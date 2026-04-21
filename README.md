@@ -95,6 +95,7 @@ This template includes `deploy-cloudflared.yml` for publishing services to the i
 
 For admin access without exposing services publicly, Tailscale works well: install on a node, advertise your node subnet, and point split DNS at that node's Tailscale IP for `{{ cluster_domain }}`.
 
+I WONT BE GOING OVER HOW TO DO THISS!! Please DYOR.
 ---
 
 ## Contributing / using as a template
