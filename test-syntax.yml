@@ -1,0 +1,6 @@
+---
+- name: Test k8s-kickstart role syntax
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - k8s-kickstart

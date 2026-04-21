@@ -1,0 +1,1294 @@
+#SPDX-License-Identifier: MIT-0
+---
+# tasks file for k8s-kickstart
+# Comprehensive Kubernetes cluster prerequisites setup for RedHat-based systems
+#
+# Tag reference:
+#   hostname       - Phase 2 only: set FQDN + populate /etc/hosts (safe to run pre-Tailscale)
+#   setup          - Phases 1-8: OS prereqs (updates, hostname, swap, kernel, sysctl, firewall, containerd, verify)
+#   k8s_install    - Phase 9: Install kubeadm, kubelet, kubectl
+#   control_plane  - Phase 10: kubeadm init (control plane only)
+#   kubectl_config - Phases 11, 16: kubeconfig setup, bash completion, alias
+#   worker_join    - Phase 12: Join worker nodes to cluster
+#   node_verify    - Phases 13-15: Verify nodes Ready, labels, static pods
+#   coredns        - Phase 17: CoreDNS verification and DNS test
+#   cilium_cli     - Phase 18: Install Cilium CLI binary
+#   cilium_verify  - Phase 19: Verify Cilium pods and status
+#   cilium_test    - Phase 20: Cross-node connectivity test pods
+#   hubble         - Phases 21-22: Enable Hubble, observe flows
+#   cilium_policy  - Phases 23-24: CiliumNetworkPolicy and enforcement verification
+#   cilium_cleanup - Phase 25: Remove test namespace and resources
+#
+# Example usage:
+#   # Full cluster setup (no Cilium post-deploy):
+#   ansible-playbook site.yml --tags setup,k8s_install,control_plane,kubectl_config,worker_join,node_verify,coredns,cilium_cli
+#
+#   # After Helm deploys Cilium, run verification:
+#   ansible-playbook site.yml --tags cilium_verify,cilium_test,hubble,cilium_policy,cilium_cleanup
+
+# Phase 1: Security Updates
+- name: Apply all available security updates
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+  tags: [setup]
+
+- name: Install base packages required by later steps
+  ansible.builtin.dnf:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ base_packages }}"
+  tags: [setup]
+
+# Phase 2: Hostname and Network Configuration
+- name: Change the Nodes Hostname
+  ansible.builtin.hostname:
+    name: "{{ node_hostname }}.{{ cluster_domain }}"
+  tags: [setup, hostname]
+
+- name: Insert Custom Env block into /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} KUBERNETES CLUSTER HOSTS"
+    block: |
+      {% for host in k8s_hosts %}
+      {{ host.ip }} {{ host.name }}.{{ cluster_domain }} {{ host.name }}
+      {% endfor %}
+  tags: [setup, hostname]
+
+# Phase 3: Disable Swap (Kubernetes requirement)
+- name: Disable Swap - Check current swap status
+  ansible.builtin.shell: swapon --show | wc -l
+  register: swap_status
+  changed_when: false
+  tags: [setup]
+
+- name: Disable Swap - Turn off swap
+  ansible.builtin.command: swapoff -a
+  when: swap_status.stdout | int > 1
+  tags: [setup]
+
+- name: Disable Swap - Remove swap entries from /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^\S+\s+none\s+swap'
+    state: absent
+  tags: [setup]
+
+# Phase 4: Configure Kernel Modules for Kubernetes Networking
+- name: Configure Kernel Modules - Create modules-load.d file
+  ansible.builtin.copy:
+    content: |
+      # Kubernetes required kernel modules
+      br_netfilter
+      overlay
+    dest: /etc/modules-load.d/k8s.conf
+    mode: "0644"
+  notify:
+    - Reload kernel modules
+  tags: [setup]
+
+- name: Configure Kernel Modules - Load modules immediately
+  ansible.builtin.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: "{{ k8s_kernel_modules }}"
+  tags: [setup]
+
+- name: Configure Kernel Modules - Verify modules are loaded
+  ansible.builtin.shell: lsmod | grep -E "br_netfilter|overlay"
+  register: module_check
+  changed_when: false
+  tags: [setup]
+
+# Phase 5: Configure Sysctl Parameters for Kubernetes Networking
+- name: Configure Sysctl - Create sysctl config file
+  ansible.builtin.copy:
+    content: |
+      # Kubernetes required sysctl parameters
+      net.bridge.bridge-nf-call-iptables = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.ipv4.ip_forward = 1
+      net.ipv4.conf.all.forwarding = 1
+      net.ipv4.conf.default.forwarding = 1
+    dest: /etc/sysctl.d/99-k8s.conf
+    mode: "0644"
+  notify:
+    - Reload systemd-sysctl
+  tags: [setup]
+
+- name: Configure Sysctl - Apply parameters immediately
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+  loop: "{{ k8s_sysctl_params | dict2items }}"
+  tags: [setup]
+
+- name: Configure Sysctl - Verify ip_forward is enabled
+  ansible.builtin.shell: cat /proc/sys/net/ipv4/ip_forward
+  register: ip_forward_check
+  changed_when: false
+  tags: [setup]
+
+# Phase 6: Firewall Configuration
+- name: Firewall - Ensure firewalld is started and enabled
+  ansible.builtin.service:
+    name: firewalld
+    state: started
+    enabled: true
+  tags: [setup]
+
+- name: Firewall - Open control plane node ports
+  ansible.posix.firewalld:
+    port: "{{ item.port }}/{{ item.protocol }}"
+    permanent: true
+    state: enabled
+    immediate: false
+  loop: "{{ control_node_ports }}"
+  when: inventory_hostname in groups['control_plane']
+  tags: [setup]
+
+- name: Firewall - Open worker node ports
+  ansible.posix.firewalld:
+    port: "{{ item.port }}/{{ item.protocol }}"
+    permanent: true
+    state: enabled
+    immediate: false
+  loop: "{{ worker_node_ports }}"
+  when: inventory_hostname in groups['workers']
+  tags: [setup]
+
+- name: Firewall - Open Cilium CNI ports on all nodes
+  ansible.posix.firewalld:
+    port: "{{ item.port }}/{{ item.protocol }}"
+    permanent: true
+    state: enabled
+    immediate: false
+  loop: "{{ cilium_ports }}"
+  tags: [setup]
+
+- name: Firewall - Reload firewalld to apply all new rules
+  ansible.builtin.service:
+    name: firewalld
+    state: reloaded
+  notify:
+    - Restart firewalld
+  tags: [setup]
+
+# Phase 7: Install Containerd Container Runtime
+- name: Containerd - Install yum-utils for repo management
+  ansible.builtin.dnf:
+    name: yum-utils
+    state: present
+  tags: [setup]
+
+- name: Containerd - Add Docker CE repository
+  ansible.builtin.command: yum-config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo
+  args:
+    creates: /etc/yum.repos.d/docker-ce.repo
+  tags: [setup]
+
+- name: Containerd - Install containerd.io package
+  ansible.builtin.dnf:
+    name: containerd.io
+    state: present
+  tags: [setup]
+
+- name: Containerd - Create config directory
+  ansible.builtin.file:
+    path: /etc/containerd
+    state: directory
+    mode: "0755"
+  tags: [setup]
+
+- name: Containerd - Generate default configuration
+  ansible.builtin.shell: |
+    containerd config default > /etc/containerd/config.toml
+  args:
+    creates: /etc/containerd/config.toml
+  tags: [setup]
+
+- name: Containerd - Enable CRI plugin (remove from disabled_plugins)
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: 'disabled_plugins\s*=\s*\["cri"\]'
+    replace: 'disabled_plugins = []'
+  notify:
+    - Restart containerd
+  tags: [setup]
+
+- name: Containerd - Configure systemd cgroup driver
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: "SystemdCgroup = false"
+    replace: "SystemdCgroup = true"
+  notify:
+    - Restart containerd
+  tags: [setup]
+
+# Enables per-registry config under /etc/containerd/certs.d/<host>/hosts.toml
+# — needed for private registries with internal CAs (e.g. Harbor).
+- name: Containerd - Set registry config_path to /etc/containerd/certs.d
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: 'config_path = ""'
+    replace: 'config_path = "/etc/containerd/certs.d"'
+  notify:
+    - Restart containerd
+  tags: [setup]
+
+- name: Containerd - Ensure certs.d directory exists
+  ansible.builtin.file:
+    path: /etc/containerd/certs.d
+    state: directory
+    mode: "0755"
+  tags: [setup]
+
+- name: Containerd - Start and enable containerd service
+  ansible.builtin.service:
+    name: containerd
+    state: started
+    enabled: true
+  tags: [setup]
+
+- name: Containerd - Flush handlers to restart containerd now
+  ansible.builtin.meta: flush_handlers
+  tags: [setup]
+
+# Phase 8: Verify Kubernetes Cluster Prerequisites
+- name: Verify - Check hostname is set correctly
+  ansible.builtin.command: hostname -f
+  register: hostname_result
+  changed_when: false
+  tags: [setup]
+
+- name: Verify - Check swap is disabled
+  ansible.builtin.shell: |
+    if [ $(swapon --show | wc -l) -eq 1 ]; then echo "OK"; else echo "FAILED"; fi
+  register: swap_verify
+  changed_when: false
+  tags: [setup]
+
+- name: Verify - Check kernel modules are loaded
+  ansible.builtin.shell: lsmod | grep -c br_netfilter
+  register: module_verify
+  changed_when: false
+  tags: [setup]
+
+- name: Verify - Check sysctl parameters
+  ansible.builtin.shell: cat /proc/sys/net/ipv4/ip_forward
+  register: sysctl_verify
+  changed_when: false
+  tags: [setup]
+
+- name: Verify - Check containerd is running
+  ansible.builtin.shell: systemctl is-active containerd
+  register: containerd_active
+  changed_when: false
+  tags: [setup]
+
+- name: Verify - Check containerd CLI works
+  ansible.builtin.command: ctr version
+  register: containerd_version
+  changed_when: false
+  tags: [setup]
+
+- name: Verify - Check firewalld is running
+  ansible.builtin.shell: systemctl is-active firewalld
+  register: firewalld_active
+  changed_when: false
+  tags: [setup]
+
+- name: Debug - Display verification results
+  ansible.builtin.debug:
+    msg: |
+      ========== KUBERNETES PREREQUISITES VERIFICATION ==========
+      Hostname: {{ hostname_result.stdout }}
+      Swap disabled: {{ swap_verify.stdout }}
+      Kernel modules loaded: {{ module_verify.stdout }}
+      IP Forward enabled: {{ sysctl_verify.stdout }}
+      Containerd active: {{ containerd_active.stdout }}
+      Containerd version: {{ containerd_version.stdout_lines[0] if containerd_version.stdout_lines else 'unknown' }}
+      Firewalld active: {{ firewalld_active.stdout }}
+      ============================================================
+  tags: [setup]
+
+# Phase 9: Install Kubernetes CLI tools with version pinning
+- name: K8s Install - Add Kubernetes repository GPG key
+  ansible.builtin.rpm_key:
+    key: https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_version }}/rpm/repodata/repomd.xml.key
+    state: present
+  tags: [k8s_install]
+
+- name: K8s Install - Add Kubernetes repository
+  ansible.builtin.yum_repository:
+    name: kubernetes
+    description: Kubernetes official repository
+    baseurl: https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_version }}/rpm/
+    enabled: true
+    gpgcheck: true
+    gpgkey: https://pkgs.k8s.io/core:/stable:/v{{ kubernetes_version }}/rpm/repodata/repomd.xml.key
+  tags: [k8s_install]
+
+- name: K8s Install - Install versionlock plugin
+  ansible.builtin.dnf:
+    name: python3-dnf-plugin-versionlock
+    state: present
+  tags: [k8s_install]
+
+- name: K8s Install - Clear any existing versionlock on k8s packages
+  ansible.builtin.command: dnf versionlock delete kubeadm kubelet kubectl
+  register: versionlock_clear
+  changed_when: versionlock_clear.rc == 0
+  failed_when: false
+  tags: [k8s_install]
+
+- name: K8s Install - Install kubeadm, kubelet, kubectl with specific version
+  ansible.builtin.dnf:
+    name:
+      - "kubeadm-{{ kubernetes_apt_release }}"
+      - "kubelet-{{ kubernetes_apt_release }}"
+      - "kubectl-{{ kubernetes_apt_release }}"
+    state: present
+  tags: [k8s_install]
+
+- name: K8s Install - Lock kubernetes packages to prevent updates
+  ansible.builtin.command: dnf versionlock add kubeadm kubelet kubectl
+  register: versionlock_result
+  changed_when: "'Adding versionlock' in versionlock_result.stdout"
+  failed_when:
+    - versionlock_result.rc != 0
+    - "'already locked' not in versionlock_result.stderr"
+  tags: [k8s_install]
+
+- name: K8s Install - Enable kubelet service
+  ansible.builtin.service:
+    name: kubelet
+    enabled: true
+    state: started
+  tags: [k8s_install]
+
+- name: K8s Install - Display installed versions
+  ansible.builtin.shell: |
+    kubeadm version
+    kubelet --version
+    kubectl version --client
+  register: k8s_versions
+  changed_when: false
+  tags: [k8s_install]
+
+- name: K8s Install - Verify installation
+  ansible.builtin.debug:
+    msg: |
+      ========== KUBERNETES INSTALLATION VERIFICATION ==========
+      {{ k8s_versions.stdout }}
+      ============================================================
+  tags: [k8s_install]
+
+# Phase 10: Initialize Kubernetes control plane
+- name: Control Plane - Check if already initialized
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: kubeadm_already_run
+  when: inventory_hostname in groups['control_plane']
+  tags: [control_plane]
+
+- name: Control Plane - Initialize cluster with kubeadm init
+  ansible.builtin.command: >
+    kubeadm init
+    --pod-network-cidr={{ pod_network_cidr }}
+    --service-cidr={{ service_cidr }}
+    --kubernetes-version={{ kubernetes_apt_release }}
+    --skip-phases=addon/kube-proxy
+  when:
+    - inventory_hostname in groups['control_plane']
+    - not kubeadm_already_run.stat.exists
+  register: kubeadm_init_result
+  tags: [control_plane]
+
+- name: Control Plane - Display kubeadm init output
+  ansible.builtin.debug:
+    msg: "{{ kubeadm_init_result.stdout_lines | default([]) }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - kubeadm_init_result is not skipped
+  tags: [control_plane]
+
+- name: Control Plane - Wait for API server availability
+  ansible.builtin.wait_for:
+    host: localhost
+    port: 6443
+    delay: 5
+    timeout: 300
+  when: inventory_hostname in groups['control_plane']
+  tags: [control_plane]
+
+# Phase 11: Configure kubectl access for admin user
+- name: Kubectl Config - Create .kube directory
+  ansible.builtin.file:
+    path: "{{ admin_home }}/.kube"
+    state: directory
+    mode: "0700"
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+- name: Kubectl Config - Copy admin.conf to kubeconfig
+  ansible.builtin.copy:
+    src: /etc/kubernetes/admin.conf
+    dest: "{{ admin_home }}/.kube/config"
+    remote_src: true
+    mode: "0600"
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+- name: Kubectl Config - Set KUBECONFIG environment variable
+  ansible.builtin.lineinfile:
+    path: "{{ admin_home }}/.bashrc"
+    line: "export KUBECONFIG=$HOME/.kube/config"
+    state: present
+    create: true
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+- name: Kubectl Config - Test kubectl access
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl cluster-info
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: kubectl_test
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+# Phase 12: Generate join token and join worker nodes
+- name: Worker Join - Generate join token (control plane only)
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubeadm token create --print-join-command
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: kubeadm_join_command
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [worker_join]
+
+- name: Worker Join - Save join command for use
+  ansible.builtin.set_fact:
+    join_command: "{{ hostvars[groups['control_plane'][0]]['kubeadm_join_command']['stdout'] }}"
+  when: inventory_hostname in groups['workers']
+  tags: [worker_join]
+
+- name: Worker Join - Check if already joined
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_conf
+  when: inventory_hostname in groups['workers']
+  tags: [worker_join]
+
+- name: Worker Join - Join cluster as worker node
+  ansible.builtin.shell: "{{ join_command }}"
+  when:
+    - inventory_hostname in groups['workers']
+    - not kubelet_conf.stat.exists
+  register: worker_join_result
+  until: worker_join_result.rc == 0
+  retries: 3
+  delay: 10
+  tags: [worker_join]
+
+- name: Worker Join - Restart kubelet after joining
+  ansible.builtin.service:
+    name: kubelet
+    state: restarted
+  when: inventory_hostname in groups['workers']
+  tags: [worker_join]
+
+# Phase 13: Verify all nodes are Ready
+- name: Node Verify - Wait for nodes to be discoverable (control plane only)
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get nodes
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: nodes_list
+  retries: 30
+  delay: 5
+  until: nodes_list.rc == 0 and (groups['workers'] | map('extract', hostvars, 'inventory_hostname') | select('in', nodes_list.stdout) | list | length == groups['workers'] | length)
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Node Verify - Wait for all nodes to be Ready
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    NOT_READY=$(kubectl get nodes --no-headers | grep -v 'Ready' | wc -l)
+    if [ $NOT_READY -eq 0 ]; then echo "All nodes Ready"; else echo "$NOT_READY nodes NotReady"; exit 1; fi
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: nodes_ready
+  retries: 60
+  delay: 5
+  until: nodes_ready.rc == 0
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Node Verify - Display node status
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get nodes -o wide
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: nodes_status
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Node Verify - Fail if any node NotReady
+  ansible.builtin.fail:
+    msg: "Cannot proceed: One or more nodes are NotReady:\n{{ nodes_status.stdout }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - nodes_status.stdout.find('NotReady') != -1
+  tags: [node_verify]
+
+# Phase 14: Label worker nodes
+- name: Node Label - Apply worker node labels
+  ansible.builtin.command: >
+    kubectl label nodes {{ item }}
+    node-role.kubernetes.io/worker=worker --overwrite
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  loop: "{{ groups['workers'] }}"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Node Label - Display node labels
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get nodes --show-labels | head -1 && kubectl get nodes --show-labels | grep worker
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: node_labels
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+# Phase 15: Verify static pods and control plane components
+- name: Pods Verify - Check static pod manifest directory
+  ansible.builtin.stat:
+    path: /etc/kubernetes/manifests
+  register: manifests_dir
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Pods Verify - List static pod manifests
+  ansible.builtin.shell: ls -la /etc/kubernetes/manifests/
+  register: manifests_list
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Pods Verify - Check for required control plane static pods
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    for pod in kube-apiserver kube-controller-manager kube-scheduler etcd; do
+      if kubectl get pods -n kube-system | grep -q $pod; then
+        echo "$pod: Found"
+      else
+        echo "$pod: NOT FOUND"
+        exit 1
+      fi
+    done
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: control_plane_pods
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+- name: Pods Verify - Display control plane pods
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get pods -n kube-system -o wide | grep -E 'kube-apiserver|kube-controller|kube-scheduler|etcd'
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: cp_pods_detail
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [node_verify]
+
+# Phase 16: Configure kubectl bash completion and alias
+- name: Kubectl Config - Install bash completion for kubectl
+  ansible.builtin.shell: |
+    kubectl completion bash | install -o root -g root -m 0755 /dev/stdin /etc/bash_completion.d/kubectl
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+- name: Kubectl Config - Add kubectl completion to bashrc
+  ansible.builtin.lineinfile:
+    path: "{{ admin_home }}/.bashrc"
+    line: "source /etc/bash_completion.d/kubectl"
+    state: present
+    create: true
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+- name: Kubectl Config - Add kubectl alias to bashrc
+  ansible.builtin.lineinfile:
+    path: "{{ admin_home }}/.bashrc"
+    line: "alias k='kubectl'"
+    state: present
+    create: true
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+- name: Kubectl Config - Add kubectl autocompletion for alias
+  ansible.builtin.lineinfile:
+    path: "{{ admin_home }}/.bashrc"
+    line: "complete -o bashdefault -o default -o nospace -F __start_kubectl k"
+    state: present
+    create: true
+  when: inventory_hostname in groups['control_plane']
+  tags: [kubectl_config]
+
+# Phase 17: Verify CoreDNS is running and test DNS resolution
+- name: CoreDNS Verify - Wait for CoreDNS deployment to be ready
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl wait --for=condition=ready pod -l k8s-app=kube-dns -n kube-system --timeout=300s 2>/dev/null || \
+    kubectl wait --for=condition=ready pod -l k8s-app=coredns -n kube-system --timeout=300s
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: coredns_wait
+  retries: 20
+  delay: 5
+  until: coredns_wait.rc == 0
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [coredns]
+
+- name: CoreDNS Verify - Display CoreDNS pods
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get pods -n kube-system -o wide -l k8s-app=coredns
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: coredns_pods
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [coredns]
+
+- name: CoreDNS Verify - Create test pod for DNS resolution
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl run -it --rm debug --image=busybox --restart=Never -- /bin/sh -c "nslookup kubernetes.default" 2>&1 | grep -q "kubernetes.default" && echo "DNS resolution: SUCCESS" || echo "DNS resolution: FAILED"
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: dns_test
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [coredns]
+
+# Final verification output
+- name: Final Status - Display complete cluster status
+  ansible.builtin.debug:
+    msg: |
+      ========== KUBERNETES CLUSTER SETUP COMPLETE ==========
+      Nodes Status:
+      {{ nodes_status.stdout }}
+
+      Node Labels:
+      {{ node_labels.stdout }}
+
+      Static Pods Location: /etc/kubernetes/manifests
+      Manifest Files:
+      {{ manifests_list.stdout }}
+
+      Control Plane Pods:
+      {{ cp_pods_detail.stdout }}
+
+      CoreDNS Pods:
+      {{ coredns_pods.stdout }}
+
+      DNS Resolution Test: {{ dns_test.stdout }}
+
+      ========== SETUP COMPLETE ==========
+      You can now use: k <command> (kubectl alias)
+      Or: kubectl <command>
+  when: inventory_hostname in groups['control_plane']
+  tags: [coredns]
+
+# Phase 18: Install Cilium CLI on control plane node
+- name: Cilium CLI - Check if already installed
+  ansible.builtin.command: cilium version --client
+  register: cilium_cli_installed
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_cli]
+
+- name: Cilium CLI - Detect system architecture
+  ansible.builtin.command: uname -m
+  register: system_arch
+  changed_when: false
+  when:
+    - inventory_hostname in groups['control_plane']
+    - cilium_cli_installed.rc != 0
+  tags: [cilium_cli]
+
+- name: Cilium CLI - Set architecture variable
+  ansible.builtin.set_fact:
+    cilium_arch: "{{ 'amd64' if system_arch.stdout == 'x86_64' else 'arm64' }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - cilium_cli_installed.rc != 0
+  tags: [cilium_cli]
+
+- name: Cilium CLI - Download Cilium CLI v{{ cilium_cli_version }}
+  ansible.builtin.get_url:
+    url: "https://github.com/cilium/cilium-cli/releases/download/v{{ cilium_cli_version }}/cilium-linux-{{ cilium_arch }}.tar.gz"
+    dest: /tmp/cilium-cli.tar.gz
+    mode: "0644"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - cilium_cli_installed.rc != 0
+  tags: [cilium_cli]
+
+- name: Cilium CLI - Install binary
+  ansible.builtin.shell: |
+    tar -xzf /tmp/cilium-cli.tar.gz -C /usr/local/bin cilium
+    chmod 0755 /usr/local/bin/cilium
+  args:
+    creates: /usr/local/bin/cilium
+  when:
+    - inventory_hostname in groups['control_plane']
+    - cilium_cli_installed.rc != 0
+  tags: [cilium_cli]
+
+- name: Cilium CLI - Verify installation
+  ansible.builtin.command: cilium version --client
+  register: cilium_cli_version_check
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_cli]
+
+- name: Cilium CLI - Display version
+  ansible.builtin.debug:
+    msg: "Cilium CLI: {{ cilium_cli_version_check.stdout }}"
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_cli]
+
+# Phase 19: Verify Cilium deployment (requires Cilium to be deployed via k8s-helm-deploy)
+- name: Cilium Verify - Wait for all Cilium pods to be running
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl wait --for=condition=ready pod -l k8s-app=cilium -n kube-system --timeout=300s
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: cilium_pods_ready
+  retries: 30
+  delay: 10
+  until: cilium_pods_ready.rc == 0
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_verify]
+
+- name: Cilium Verify - Display Cilium pod status
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get pods -n kube-system -l k8s-app=cilium -o wide
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: cilium_pods_status
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_verify]
+
+- name: Cilium Verify - Run cilium status check
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cilium status --wait
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: cilium_status
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_verify]
+
+- name: Cilium Verify - Display status
+  ansible.builtin.debug:
+    msg: |
+      ========== CILIUM STATUS ==========
+      Pods:
+      {{ cilium_pods_status.stdout }}
+
+      Status:
+      {{ cilium_status.stdout }}
+      ====================================
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_verify]
+
+# Phase 20: Deploy test pods on different worker nodes and confirm connectivity
+- name: Cilium Connectivity - Create test namespace
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl create namespace {{ cilium_test_namespace }} --dry-run=client -o yaml | kubectl apply -f -
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Deploy test pod on worker node 1
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cat <<'MANIFEST' | kubectl apply -f -
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: test-pod-1
+      namespace: {{ cilium_test_namespace }}
+      labels:
+        app: connectivity-test
+        node: worker1
+    spec:
+      nodeName: {{ groups['workers'][0] }}
+      containers:
+        - name: netshoot
+          image: nicolaka/netshoot:latest
+          command: ["sleep", "3600"]
+      terminationGracePeriodSeconds: 0
+    MANIFEST
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Deploy test pod on worker node 2
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cat <<'MANIFEST' | kubectl apply -f -
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: test-pod-2
+      namespace: {{ cilium_test_namespace }}
+      labels:
+        app: connectivity-test
+        node: worker2
+    spec:
+      nodeName: {{ groups['workers'][1] }}
+      containers:
+        - name: netshoot
+          image: nicolaka/netshoot:latest
+          command: ["sleep", "3600"]
+      terminationGracePeriodSeconds: 0
+    MANIFEST
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Wait for test pods to be ready
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl wait --for=condition=ready pod -l app=connectivity-test -n {{ cilium_test_namespace }} --timeout=120s
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: test_pods_ready
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Get test-pod-2 IP address
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get pod test-pod-2 -n {{ cilium_test_namespace }} -o jsonpath='{.status.podIP}'
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: test_pod_2_ip
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Ping test-pod-2 from test-pod-1
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl exec -n {{ cilium_test_namespace }} test-pod-1 -- ping -c 3 -W 5 {{ test_pod_2_ip.stdout }}
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: ping_result
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Verify cross-node communication
+  ansible.builtin.debug:
+    msg: |
+      ========== CNI CONNECTIVITY TEST ==========
+      test-pod-1 ({{ groups['workers'][0] }}) -> test-pod-2 ({{ groups['workers'][1] }}) @ {{ test_pod_2_ip.stdout }}
+      {{ ping_result.stdout }}
+      =============================================
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_test]
+
+- name: Cilium Connectivity - Fail if ping failed
+  ansible.builtin.fail:
+    msg: "CNI connectivity test FAILED: test-pod-1 cannot reach test-pod-2 across nodes"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - ping_result.rc != 0
+  tags: [cilium_test]
+
+# Phase 21: Enable Hubble via Helm upgrade and install Hubble CLI
+- name: Hubble - Get current Helm values
+  ansible.builtin.shell: helm get values cilium -n kube-system -o yaml > /tmp/helm-values/cilium-current.yml
+  become: false
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble - Enable Hubble via Helm upgrade
+  ansible.builtin.command: >-
+    helm upgrade cilium cilium/cilium
+    --namespace kube-system
+    --values /tmp/helm-values/cilium-current.yml
+    --set hubble.enabled=true
+    --set hubble.relay.enabled=true
+    --set hubble.ui.enabled=true
+    --wait --timeout 300s
+  become: false
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: hubble_enable
+  changed_when: hubble_enable.rc == 0
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble - Wait for Hubble relay to be ready
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl wait --for=condition=ready pod -l k8s-app=hubble-relay -n kube-system --timeout=300s
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: hubble_relay_ready
+  retries: 10
+  delay: 10
+  until: hubble_relay_ready.rc == 0
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble CLI - Check if already installed
+  ansible.builtin.command: /usr/local/bin/hubble version
+  register: hubble_cli_installed
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble CLI - Detect system architecture
+  ansible.builtin.command: uname -m
+  register: hubble_system_arch
+  changed_when: false
+  when:
+    - inventory_hostname in groups['control_plane']
+    - hubble_cli_installed.rc != 0
+  tags: [hubble]
+
+- name: Hubble CLI - Set architecture variable
+  ansible.builtin.set_fact:
+    hubble_arch: "{{ 'amd64' if hubble_system_arch.stdout == 'x86_64' else 'arm64' }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - hubble_cli_installed.rc != 0
+  tags: [hubble]
+
+- name: Hubble CLI - Download Hubble CLI v{{ hubble_cli_version }}
+  ansible.builtin.get_url:
+    url: "https://github.com/cilium/hubble/releases/download/v{{ hubble_cli_version }}/hubble-linux-{{ hubble_arch }}.tar.gz"
+    dest: /tmp/hubble-cli.tar.gz
+    mode: "0644"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - hubble_cli_installed.rc != 0
+  tags: [hubble]
+
+- name: Hubble CLI - Install binary
+  ansible.builtin.shell: |
+    tar -xzf /tmp/hubble-cli.tar.gz -C /usr/local/bin hubble
+    chmod 0755 /usr/local/bin/hubble
+  args:
+    creates: /usr/local/bin/hubble
+  when:
+    - inventory_hostname in groups['control_plane']
+    - hubble_cli_installed.rc != 0
+  tags: [hubble]
+
+- name: Hubble CLI - Verify installation
+  ansible.builtin.command: /usr/local/bin/hubble version
+  register: hubble_cli_version_check
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble - Verify Hubble status
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cilium hubble port-forward &
+    sleep 3
+    /usr/local/bin/hubble status
+    kill %1 2>/dev/null || true
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: hubble_status
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble - Display status
+  ansible.builtin.debug:
+    msg: |
+      ========== HUBBLE STATUS ==========
+      {{ hubble_cli_version_check.stdout }}
+      {{ hubble_status.stdout }}
+      =====================================
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+# Phase 22: Use Hubble to observe live traffic between test pods
+- name: Hubble Observe - Generate traffic and capture flows
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    # Start port-forward in background
+    cilium hubble port-forward &
+    PF_PID=$!
+    sleep 3
+
+    # Generate traffic from test-pod-1 to test-pod-2
+    kubectl exec -n {{ cilium_test_namespace }} test-pod-1 -- ping -c 5 -W 5 {{ test_pod_2_ip.stdout }} &
+
+    # Capture Hubble flows for the test namespace
+    /usr/local/bin/hubble observe --namespace {{ cilium_test_namespace }} --first 10 2>&1
+    RESULT=$?
+
+    kill $PF_PID 2>/dev/null || true
+    exit $RESULT
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: hubble_flows
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+- name: Hubble Observe - Display captured flows
+  ansible.builtin.debug:
+    msg: |
+      ========== HUBBLE FLOW OBSERVATION ==========
+      {{ hubble_flows.stdout }}
+      ================================================
+  when: inventory_hostname in groups['control_plane']
+  tags: [hubble]
+
+# Phase 23: Deploy CiliumNetworkPolicy - deny all ingress except from allowed label
+- name: NetworkPolicy - Apply deny-all ingress policy with label exception
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cat <<'MANIFEST' | kubectl apply -f -
+    apiVersion: cilium.io/v2
+    kind: CiliumNetworkPolicy
+    metadata:
+      name: deny-all-except-allowed
+      namespace: {{ cilium_test_namespace }}
+    spec:
+      endpointSelector:
+        matchLabels:
+          app: protected-app
+      ingress:
+        - fromEndpoints:
+            - matchLabels:
+                access: allowed
+    MANIFEST
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: NetworkPolicy - Deploy protected target pod
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cat <<'MANIFEST' | kubectl apply -f -
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: protected-pod
+      namespace: {{ cilium_test_namespace }}
+      labels:
+        app: protected-app
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - containerPort: 80
+      terminationGracePeriodSeconds: 0
+    MANIFEST
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: NetworkPolicy - Deploy allowed client pod (has access label)
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cat <<'MANIFEST' | kubectl apply -f -
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: allowed-client
+      namespace: {{ cilium_test_namespace }}
+      labels:
+        app: test-client
+        access: allowed
+    spec:
+      containers:
+        - name: netshoot
+          image: nicolaka/netshoot:latest
+          command: ["sleep", "3600"]
+      terminationGracePeriodSeconds: 0
+    MANIFEST
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: NetworkPolicy - Deploy blocked client pod (no access label)
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    cat <<'MANIFEST' | kubectl apply -f -
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: blocked-client
+      namespace: {{ cilium_test_namespace }}
+      labels:
+        app: test-client
+    spec:
+      containers:
+        - name: netshoot
+          image: nicolaka/netshoot:latest
+          command: ["sleep", "3600"]
+      terminationGracePeriodSeconds: 0
+    MANIFEST
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: NetworkPolicy - Wait for all policy test pods to be ready
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl wait --for=condition=ready pod protected-pod allowed-client blocked-client -n {{ cilium_test_namespace }} --timeout=120s
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: NetworkPolicy - Get protected pod IP
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl get pod protected-pod -n {{ cilium_test_namespace }} -o jsonpath='{.status.podIP}'
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: protected_pod_ip
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+# Phase 24: Verify CiliumNetworkPolicy enforcement
+- name: Enforcement - Test allowed client CAN reach protected pod
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl exec -n {{ cilium_test_namespace }} allowed-client -- curl -s --connect-timeout 5 --max-time 10 http://{{ protected_pod_ip.stdout }}:80
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: allowed_result
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: Enforcement - Verify allowed client got a response
+  ansible.builtin.assert:
+    that:
+      - allowed_result.rc == 0
+    fail_msg: "FAILED: Allowed client (with 'access: allowed' label) could NOT reach protected pod"
+    success_msg: "PASSED: Allowed client successfully reached protected pod"
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: Enforcement - Test blocked client CANNOT reach protected pod
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl exec -n {{ cilium_test_namespace }} blocked-client -- curl -s --connect-timeout 5 --max-time 10 http://{{ protected_pod_ip.stdout }}:80
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: blocked_result
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: Enforcement - Verify blocked client was denied
+  ansible.builtin.assert:
+    that:
+      - blocked_result.rc != 0
+    fail_msg: "FAILED: Blocked client (without 'access: allowed' label) was able to reach protected pod - policy NOT enforced"
+    success_msg: "PASSED: Blocked client was correctly denied access to protected pod - policy IS enforced"
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+- name: Enforcement - Display network policy test results
+  ansible.builtin.debug:
+    msg: |
+      ========== CILIUM NETWORK POLICY ENFORCEMENT ==========
+      Policy: deny-all-except-allowed (namespace: {{ cilium_test_namespace }})
+      Target: protected-pod (label: app=protected-app)
+
+      Allowed client (label: access=allowed): {{ 'PASS - Connected' if allowed_result.rc == 0 else 'FAIL - Blocked' }}
+      Blocked client (no access label):       {{ 'PASS - Denied' if blocked_result.rc != 0 else 'FAIL - Connected' }}
+
+      Enforcement: {{ 'VERIFIED' if allowed_result.rc == 0 and blocked_result.rc != 0 else 'FAILED' }}
+      ==========================================================
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_policy]
+
+# Phase 25: Cleanup test resources
+- name: Cleanup - Remove test namespace and all resources
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    kubectl delete namespace {{ cilium_test_namespace }} --ignore-not-found
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+  tags: [cilium_cleanup]

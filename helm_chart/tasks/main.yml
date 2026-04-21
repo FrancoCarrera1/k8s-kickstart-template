@@ -1,0 +1,81 @@
+#SPDX-License-Identifier: MIT-0
+---
+# tasks file for helm_chart
+- name: Assert required variables are defined
+  ansible.builtin.assert:
+    that:
+      - helm_chart_name is defined and helm_chart_name | length > 0
+      - helm_chart_ref is defined and helm_chart_ref | length > 0
+      - helm_repo_name is defined and helm_repo_name | length > 0
+      - helm_repo_url is defined and helm_repo_url | length > 0
+    fail_msg: "helm_chart_name, helm_chart_ref, helm_repo_name, and helm_repo_url are required."
+
+- name: Ensure render directory exists
+  ansible.builtin.file:
+    path: "{{ helm_render_dir }}"
+    state: directory
+    mode: "0700"
+  when: helm_values_templates | length > 0
+  delegate_to: localhost
+  run_once: true
+
+- name: Render Jinja values templates
+  ansible.builtin.template:
+    src: "{{ (item.src | default(item)) }}"
+    dest: "{{ helm_render_dir }}/{{ (item.src | default(item)) | basename | regex_replace('\\.j2$', '') }}"
+    mode: "0600"
+  loop: "{{ helm_values_templates }}"
+  register: rendered_templates
+  delegate_to: localhost
+  run_once: true
+  when: helm_values_templates | length > 0
+
+- name: Build final values_files list (static + rendered)
+  ansible.builtin.set_fact:
+    _helm_values_files_combined: >-
+      {{ helm_values_files
+         + (rendered_templates.results | default([]) | map(attribute='dest') | select('string') | list) }}
+
+- name: Add Helm repository ({{ helm_repo_name }})
+  kubernetes.core.helm_repository:
+    name: "{{ helm_repo_name }}"
+    repo_url: "{{ helm_repo_url }}"
+    state: present
+  when: helm_release_state == 'present'
+
+- name: Deploy Helm release ({{ helm_release_name }})
+  kubernetes.core.helm:
+    name: "{{ helm_release_name }}"
+    chart_ref: "{{ helm_chart_ref }}"
+    chart_version: "{{ helm_chart_version | default(omit, true) }}"
+    release_namespace: "{{ helm_namespace }}"
+    create_namespace: "{{ helm_create_namespace }}"
+    state: "{{ helm_release_state }}"
+    wait: "{{ helm_wait }}"
+    wait_timeout: "{{ helm_wait_timeout }}"
+    values: "{{ helm_values }}"
+    values_files: "{{ _helm_values_files_combined }}"
+    kubeconfig: "{{ helm_kubeconfig | default(omit, true) }}"
+    context: "{{ helm_kube_context | default(omit, true) }}"
+  register: _helm_release
+
+# Only restart when helm actually applied a change — a no-op upgrade means
+# Secrets/ConfigMaps are identical, so there's nothing stale to pick up.
+- name: Rollout-restart workloads so refreshed Secrets/ConfigMaps are picked up
+  kubernetes.core.k8s:
+    state: present
+    definition:
+      apiVersion: apps/v1
+      kind: "{{ item.kind }}"
+      metadata:
+        name: "{{ item.name }}"
+        namespace: "{{ item.namespace | default(helm_namespace) }}"
+      spec:
+        template:
+          metadata:
+            annotations:
+              kubectl.kubernetes.io/restartedAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+  loop: "{{ helm_rollout_restart }}"
+  when:
+    - helm_rollout_restart | length > 0
+    - _helm_release.changed | default(false)

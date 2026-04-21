@@ -1,0 +1,24 @@
+---
+# Helm values for awx-operator chart
+# Rendered at deploy time — vault vars are injected here by Ansible
+#
+# Exposed via Gateway API (HTTPRoute attached to the shared cluster Gateway),
+# so the operator does not create an Ingress. TLS is terminated at the Gateway.
+
+AWX:
+  enabled: true
+  name: "{{ awx_instance_name }}"
+  spec:
+    admin_user: "{{ awx_admin_user }}"
+    admin_password_secret: "{{ awx_instance_name }}-admin-password"
+    hostname: "{{ awx_hostname }}"
+    replicas: {{ awx_replicas }}
+    resource_requirements:
+      requests:
+        cpu: "{{ awx_resource_requests_cpu }}"
+        memory: "{{ awx_resource_requests_memory }}"
+      limits:
+        cpu: "{{ awx_resource_limits_cpu }}"
+        memory: "{{ awx_resource_limits_memory }}"
+    service_type: ClusterIP
+    ingress_type: none

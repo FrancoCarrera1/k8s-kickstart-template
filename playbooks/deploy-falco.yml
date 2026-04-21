@@ -1,0 +1,129 @@
+---
+# Falco — runtime security monitoring. DaemonSet on every node inspects
+# syscalls via the modern-ebpf driver. Events ship to falcosidekick, which
+# forwards to Prometheus and (optionally) exposes a web UI on the shared
+# Gateway at falco_hostname.
+- name: Deploy Falco
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Create falco namespace
+      kubernetes.core.k8s:
+        name: "{{ falco_namespace }}"
+        api_version: v1
+        kind: Namespace
+        state: present
+
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: falcosecurity
+        helm_repo_url: https://falcosecurity.github.io/charts
+        helm_chart_name: falco
+        helm_chart_ref: falcosecurity/falco
+        helm_chart_version: "{{ falco_chart_version }}"
+        helm_namespace: "{{ falco_namespace }}"
+        helm_create_namespace: false
+        helm_values_templates:
+          - templates/falco.yml.j2
+        # The UI reads its creds from a Secret via envFrom, so credential
+        # changes only land when the pod restarts. Bounce the UI (and
+        # falcosidekick, which also consumes config via envFrom) on every
+        # changed helm upgrade. The main Falco DaemonSet doesn't need this —
+        # the chart adds a checksum/config annotation that rolls it on change.
+        helm_rollout_restart:
+          - kind: Deployment
+            name: falco-falcosidekick
+          - kind: Deployment
+            name: falco-falcosidekick-ui
+
+  post_tasks:
+    - name: Wait for Falco DaemonSet to be fully rolled out
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: DaemonSet
+        name: falco
+        namespace: "{{ falco_namespace }}"
+      register: falco_ds
+      until:
+        - falco_ds.resources | length > 0
+        - (falco_ds.resources[0].status.numberReady | default(0))
+          == (falco_ds.resources[0].status.desiredNumberScheduled | default(-1))
+        - (falco_ds.resources[0].status.desiredNumberScheduled | default(0)) > 0
+      retries: 30
+      delay: 10
+
+    - name: Wait for falcosidekick deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: falco-falcosidekick
+        namespace: "{{ falco_namespace }}"
+      register: sidekick_deploy
+      until:
+        - sidekick_deploy.resources | length > 0
+        - (sidekick_deploy.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 30
+      delay: 10
+
+    - name: Wait for falcosidekick-ui deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: falco-falcosidekick-ui
+        namespace: "{{ falco_namespace }}"
+      register: sidekick_ui
+      until:
+        - sidekick_ui.resources | length > 0
+        - (sidekick_ui.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 30
+      delay: 10
+      when: falco_ui_enabled | default(true)
+
+    - name: Create HTTPRoute for falcosidekick-ui on the shared Gateway
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: HTTPRoute
+          metadata:
+            name: falcosidekick-ui
+            namespace: "{{ falco_namespace }}"
+          spec:
+            parentRefs:
+              - name: "{{ gateway_name }}"
+                namespace: "{{ gateway_namespace }}"
+                sectionName: https
+            hostnames:
+              - "{{ falco_hostname }}"
+            rules:
+              - matches:
+                  - path:
+                      type: PathPrefix
+                      value: /
+                backendRefs:
+                  - name: falco-falcosidekick-ui
+                    port: 2802
+      when: falco_ui_enabled | default(true)
+
+    - name: Display Falco verification
+      ansible.builtin.debug:
+        msg: |
+          ========== FALCO VERIFICATION ==========
+          Driver:    {{ falco_driver }}
+          Nodes:     {{ falco_ds.resources[0].status.numberReady | default(0) }}/{{ falco_ds.resources[0].status.desiredNumberScheduled | default(0) }} ready
+          Namespace: {{ falco_namespace }}
+          {% if falco_ui_enabled | default(true) %}
+          UI:        https://{{ falco_hostname }} (user: {{ falco_ui_user }}, password in vault: falco_ui_password)
+          {% endif %}
+
+          Tail live events:
+            kubectl -n {{ falco_namespace }} logs -l app.kubernetes.io/name=falco -f
+
+          Generate a test event from any node:
+            kubectl -n {{ falco_namespace }} exec -it ds/falco -- \
+              sh -c 'cat /etc/shadow > /dev/null'
+          (triggers "Read sensitive file untrusted" rule)
+          ========================================

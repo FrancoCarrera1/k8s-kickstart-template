@@ -1,0 +1,20 @@
+---
+- name: Deploy ingress-nginx
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: ingress-nginx
+        helm_repo_url: https://kubernetes.github.io/ingress-nginx
+        helm_chart_name: ingress-nginx
+        helm_chart_ref: ingress-nginx/ingress-nginx
+        helm_chart_version: "4.12.1"
+        helm_namespace: ingress-nginx
+        helm_values:
+          controller:
+            service:
+              type: LoadBalancer
+              annotations:
+                metallb.universe.tf/loadBalancerIPs: "{{ ingress_loadbalancer_ip }}"

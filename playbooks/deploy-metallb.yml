@@ -1,0 +1,99 @@
+---
+- name: Deploy MetalLB (L2 mode)
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: metallb
+        helm_repo_url: https://metallb.github.io/metallb
+        helm_chart_name: metallb
+        helm_chart_ref: metallb/metallb
+        helm_chart_version: "{{ metallb_chart_version }}"
+        helm_namespace: "{{ metallb_namespace }}"
+        helm_create_namespace: true
+        helm_values_templates:
+          - templates/metallb.yml.j2
+
+  post_tasks:
+    - name: Wait for MetalLB controller deployment to be available
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: metallb-controller
+        namespace: "{{ metallb_namespace }}"
+      register: metallb_controller
+      until:
+        - metallb_controller.resources | length > 0
+        - (metallb_controller.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 30
+      delay: 10
+
+    - name: Create IPAddressPool ({{ metallb_ip_pool_range }})
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: metallb.io/v1beta1
+          kind: IPAddressPool
+          metadata:
+            name: "{{ metallb_ip_pool_name }}"
+            namespace: "{{ metallb_namespace }}"
+          spec:
+            addresses:
+              - "{{ metallb_ip_pool_range }}"
+
+    - name: Create L2Advertisement for pool
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: metallb.io/v1beta1
+          kind: L2Advertisement
+          metadata:
+            name: "{{ metallb_ip_pool_name }}-l2"
+            namespace: "{{ metallb_namespace }}"
+          spec:
+            ipAddressPools:
+              - "{{ metallb_ip_pool_name }}"
+
+    - name: Get MetalLB pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ metallb_namespace }}"
+      register: metallb_pods
+
+    - name: Get IPAddressPool
+      kubernetes.core.k8s_info:
+        api_version: metallb.io/v1beta1
+        kind: IPAddressPool
+        namespace: "{{ metallb_namespace }}"
+      register: metallb_pools
+
+    - name: Get L2Advertisement
+      kubernetes.core.k8s_info:
+        api_version: metallb.io/v1beta1
+        kind: L2Advertisement
+        namespace: "{{ metallb_namespace }}"
+      register: metallb_l2adverts
+
+    - name: Display MetalLB verification
+      ansible.builtin.debug:
+        msg: |
+          ========== METALLB VERIFICATION ==========
+          Pods:
+          {% for p in metallb_pods.resources %}
+            - {{ p.metadata.name }}: {{ p.status.phase }}
+          {% endfor %}
+
+          IPAddressPools:
+          {% for pool in metallb_pools.resources %}
+            - {{ pool.metadata.name }}: {{ pool.spec.addresses | join(', ') }}
+          {% endfor %}
+
+          L2Advertisements:
+          {% for ad in metallb_l2adverts.resources %}
+            - {{ ad.metadata.name }} → pools: {{ ad.spec.ipAddressPools | join(', ') }}
+          {% endfor %}
+          ===========================================

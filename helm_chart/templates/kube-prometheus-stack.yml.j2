@@ -1,0 +1,53 @@
+---
+# kube-prometheus-stack values
+# Chart bundles: prometheus-operator, Prometheus, Grafana, AlertManager,
+# node-exporter, kube-state-metrics. We terminate TLS at the shared Gateway
+# so the chart's own ingress is disabled — HTTPRoute lives in the playbook.
+
+prometheus:
+  prometheusSpec:
+    retention: "{{ prometheus_retention }}"
+    # Pull in all ServiceMonitors/PodMonitors cluster-wide, not just ones
+    # labelled release=<this release>. Lets other charts (Harbor, Cilium,
+    # etc.) expose metrics without knowing our release name.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ prometheus_storage_class }}
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: {{ prometheus_storage_size }}
+
+alertmanager:
+  alertmanagerSpec:
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ prometheus_storage_class }}
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: {{ alertmanager_storage_size }}
+
+grafana:
+  adminUser: {{ grafana_admin_user }}
+  adminPassword: "{{ grafana_admin_password }}"
+  persistence:
+    enabled: true
+    storageClassName: {{ prometheus_storage_class }}
+    size: {{ grafana_storage_size }}
+  # Tell Grafana it's being served behind an HTTPS proxy so generated links
+  # (share URLs, alert links) use the public hostname instead of the pod IP.
+  grafana.ini:
+    server:
+      root_url: "https://{{ grafana_hostname }}"
+      serve_from_sub_path: false
+  # Disable the chart's Ingress — HTTPRoute on the shared Gateway is created
+  # by the playbook instead.
+  ingress:
+    enabled: false

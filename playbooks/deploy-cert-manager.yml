@@ -1,0 +1,109 @@
+---
+- name: Deploy cert-manager
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: jetstack
+        helm_repo_url: https://charts.jetstack.io
+        helm_chart_name: cert-manager
+        helm_chart_ref: jetstack/cert-manager
+        helm_chart_version: "v1.17.2"
+        helm_namespace: cert-manager
+        helm_values:
+          crds:
+            enabled: true
+
+- name: Bootstrap internal CA + ClusterIssuers
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Wait for cert-manager webhook to be ready
+      kubernetes.core.k8s_info:
+        kind: Deployment
+        name: cert-manager-webhook
+        namespace: cert-manager
+        wait: true
+        wait_condition:
+          type: Available
+          status: "True"
+        wait_timeout: 120
+
+    # selfsigned-issuer exists only to bootstrap the internal CA below.
+    # Apps should use ca-issuer (set via cluster_cert_issuer) so every cert
+    # chains to a single CA that clients/nodes can trust once.
+    - name: Create self-signed ClusterIssuer (bootstrap only)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: cert-manager.io/v1
+          kind: ClusterIssuer
+          metadata:
+            name: selfsigned-issuer
+          spec:
+            selfSigned: {}
+
+    - name: Create internal CA Certificate (signed by selfsigned-issuer)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: cert-manager.io/v1
+          kind: Certificate
+          metadata:
+            name: "{{ internal_ca_cert_name }}"
+            namespace: cert-manager
+          spec:
+            isCA: true
+            commonName: "{{ internal_ca_common_name }}"
+            secretName: "{{ internal_ca_secret }}"
+            duration: 87600h    # 10y
+            renewBefore: 720h   # 30d
+            privateKey:
+              algorithm: ECDSA
+              size: 256
+            issuerRef:
+              name: selfsigned-issuer
+              kind: ClusterIssuer
+              group: cert-manager.io
+
+    - name: Wait for internal CA Secret to exist
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ internal_ca_secret }}"
+        namespace: cert-manager
+      register: internal_ca_secret_info
+      until: internal_ca_secret_info.resources | length > 0
+      retries: 30
+      delay: 2
+
+    - name: Create ca-issuer ClusterIssuer (signs all app certs)
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: cert-manager.io/v1
+          kind: ClusterIssuer
+          metadata:
+            name: ca-issuer
+          spec:
+            ca:
+              secretName: "{{ internal_ca_secret }}"
+
+    - name: Display CA extraction command
+      ansible.builtin.debug:
+        msg: |
+          ========== INTERNAL CA READY ==========
+          ClusterIssuer: ca-issuer (use this via cluster_cert_issuer)
+          CA secret:     cert-manager/{{ internal_ca_secret }}
+
+          Extract the CA cert (trust this once on clients + nodes):
+            kubectl -n cert-manager get secret {{ internal_ca_secret }} \
+              -o jsonpath='{.data.ca\.crt}' | base64 -d > ramsec-ca.crt
+
+          Install on macOS:
+            sudo security add-trusted-cert -d -r trustRoot \
+              -k /Library/Keychains/System.keychain ramsec-ca.crt
+          =======================================

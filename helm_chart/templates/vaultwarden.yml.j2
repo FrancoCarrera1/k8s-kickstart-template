@@ -1,0 +1,38 @@
+---
+# Vaultwarden (guerzon/vaultwarden chart)
+image:
+  tag: latest
+
+# ADMIN_TOKEN gates the /admin UI — stored in Ansible vault
+adminToken:
+  value: "{{ vaultwarden_admin_token }}"
+
+# DOMAIN must match the public-facing URL (Bitwarden clients validate it).
+# If cloudflared publishes Vaultwarden on a public hostname, this should
+# match the same hostname internal clients use — split-horizon DNS makes
+# both resolvers land on the right backend.
+domain: "{{ vaultwarden_domain }}"
+
+# Trust the X-Forwarded-For header so rate-limiting sees the real client IP
+# (cloudflared adds it; the Gateway preserves it for internal requests).
+ipHeader: "X-Forwarded-For"
+
+# Service exposed to HTTPRoute + cloudflared tunnel.
+# Chart default: service port 80 → pod port 8080 (Rocket's default). Don't
+# override rocketPort — the chart's liveness/readiness probes are hardcoded
+# to 8080 and won't follow a custom port.
+service:
+  type: ClusterIP
+  port: 80
+
+# Persistent data (SQLite DB + attachments). Importing from your existing
+# instance: copy db.sqlite3 + attachments/ into this PVC after first boot.
+storage:
+  data:
+    name: data
+    size: "{{ vaultwarden_data_size }}"
+    class: "{{ vaultwarden_storage_class }}"
+    accessMode: ReadWriteOnce
+
+ingress:
+  enabled: false

@@ -1,0 +1,12 @@
+#SPDX-License-Identifier: MIT-0
+galaxy_info:
+  author: Franco
+  description: Reusable role for deploying Helm charts via kubernetes.core
+  license: MIT
+  min_ansible_version: "2.14"
+  galaxy_tags:
+    - kubernetes
+    - helm
+    - k8s
+
+dependencies: []

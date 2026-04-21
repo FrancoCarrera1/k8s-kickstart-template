@@ -1,0 +1,98 @@
+---
+- name: Deploy Harbor container registry
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: harbor
+        helm_repo_url: https://helm.goharbor.io
+        helm_chart_name: harbor
+        helm_chart_ref: harbor/harbor
+        helm_chart_version: "{{ harbor_chart_version }}"
+        helm_namespace: "{{ harbor_namespace }}"
+        helm_create_namespace: true
+        helm_wait_timeout: "15m"
+        helm_values_templates:
+          - templates/harbor.yml.j2
+
+  post_tasks:
+    - name: Wait for Harbor core deployment to be available
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: harbor-core
+        namespace: "{{ harbor_namespace }}"
+      register: harbor_core
+      until:
+        - harbor_core.resources | length > 0
+        - (harbor_core.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 60
+      delay: 15
+
+    - name: Create HTTPRoute for Harbor on the shared Gateway
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: HTTPRoute
+          metadata:
+            name: harbor
+            namespace: "{{ harbor_namespace }}"
+          spec:
+            parentRefs:
+              - name: "{{ gateway_name }}"
+                namespace: "{{ gateway_namespace }}"
+                sectionName: https
+            hostnames:
+              - "{{ harbor_hostname }}"
+            rules:
+              - matches:
+                  - path:
+                      type: PathPrefix
+                      value: /
+                backendRefs:
+                  - name: harbor
+                    port: 80
+
+    - name: Get Harbor pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ harbor_namespace }}"
+      register: harbor_pods
+
+    - name: Get Harbor HTTPRoute
+      kubernetes.core.k8s_info:
+        api_version: gateway.networking.k8s.io/v1
+        kind: HTTPRoute
+        name: harbor
+        namespace: "{{ harbor_namespace }}"
+      register: harbor_route
+
+    - name: Display Harbor verification
+      ansible.builtin.debug:
+        msg: |
+          ========== HARBOR VERIFICATION ==========
+          Pods:
+          {% for p in harbor_pods.resources %}
+            - {{ p.metadata.name }}: {{ p.status.phase }}
+          {% endfor %}
+
+          HTTPRoute:
+          {% if harbor_route.resources | length > 0 %}
+            - {{ harbor_route.resources[0].metadata.name }} → hosts: {{ harbor_route.resources[0].spec.hostnames | join(', ') }}
+              parent: {{ harbor_route.resources[0].spec.parentRefs[0].namespace }}/{{ harbor_route.resources[0].spec.parentRefs[0].name }}
+          {% endif %}
+
+          URL: {{ 'https://' ~ harbor_hostname }}
+          Admin user: admin
+          Admin password: (from vault → harbor_admin_password)
+
+          Next steps:
+            1. Re-run configure-coredns.yml to add/update {{ harbor_hostname }} DNS
+            2. Restart dnsmasq on node01 to flush cache
+            3. (Later) Run deploy-harbor-node-trust.yml to install Harbor CA on all nodes
+          ===========================================

@@ -1,0 +1,41 @@
+---
+# Helm values for harbor/harbor chart
+# Rendered at deploy time — vault vars are injected here by Ansible
+#
+# Exposed via Gateway API (HTTPRoute attached to the shared cluster Gateway),
+# so this chart does not create an Ingress. TLS is terminated at the Gateway.
+
+expose:
+  type: clusterIP
+  tls:
+    enabled: false
+  clusterIP:
+    name: harbor
+
+externalURL: "https://{{ harbor_hostname }}"
+
+harborAdminPassword: "{{ harbor_admin_password }}"
+
+persistence:
+  enabled: true
+  resourcePolicy: keep
+  persistentVolumeClaim:
+    registry:
+      storageClass: "{{ harbor_storage_class }}"
+      size: "{{ harbor_registry_size }}"
+    jobservice:
+      jobLog:
+        storageClass: "{{ harbor_storage_class }}"
+        size: "{{ harbor_jobservice_size }}"
+    database:
+      storageClass: "{{ harbor_storage_class }}"
+      size: "{{ harbor_database_size }}"
+    redis:
+      storageClass: "{{ harbor_storage_class }}"
+      size: "{{ harbor_redis_size }}"
+    trivy:
+      storageClass: "{{ harbor_storage_class }}"
+      size: "{{ harbor_trivy_size }}"
+
+trivy:
+  enabled: true

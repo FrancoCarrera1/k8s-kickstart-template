@@ -1,0 +1,17 @@
+# Copy to `inventory` and adjust hostnames / IPs / SSH user for your cluster.
+# SSH auth: prefer key-based; set ansible_ssh_pass in secrets.yml only if you
+# really need password auth. Same for ansible_become_password.
+
+[control_plane]
+node01.example.com ansible_host=192.168.1.11
+
+[workers]
+node02.example.com ansible_host=192.168.1.12
+node03.example.com ansible_host=192.168.1.13
+
+[kubernetes:children]
+control_plane
+workers
+
+[kubernetes:vars]
+ansible_user=admin

@@ -1,0 +1,15 @@
+#SPDX-License-Identifier: MIT-0
+galaxy_info:
+  author: Kubernetes Community
+  description: Deploy Helm charts dynamically using Ansible variables and Jinja2 templates
+  company:
+
+  issue_tracker_url: https://github.com/your-org/k8s-kickstart/issues
+
+  license: MIT-0
+
+  min_ansible_version: 2.9
+
+  galaxy_tags: []
+
+dependencies: []

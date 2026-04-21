@@ -1,0 +1,9 @@
+---
+# Policy Reporter — Kyverno-compatible UI + metrics backend
+# UI subchart ships with the same chart; enable it explicitly.
+ui:
+  enabled: true
+
+# Pull Kyverno plugin so the UI can show policy details + remediation
+kyvernoPlugin:
+  enabled: true

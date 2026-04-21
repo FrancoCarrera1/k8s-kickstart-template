@@ -1,0 +1,14 @@
+---
+# Kyverno admission + background controllers
+# Split into four controllers since v1.10; each can be scaled independently.
+admissionController:
+  replicas: {{ kyverno_admission_replicas }}
+
+backgroundController:
+  replicas: {{ kyverno_background_replicas }}
+
+cleanupController:
+  replicas: {{ kyverno_cleanup_replicas }}
+
+reportsController:
+  replicas: {{ kyverno_reports_replicas }}

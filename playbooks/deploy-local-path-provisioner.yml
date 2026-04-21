@@ -1,0 +1,20 @@
+---
+- name: Deploy local-path-provisioner
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Apply local-path-provisioner manifest
+      kubernetes.core.k8s:
+        state: present
+        src: https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.28/deploy/local-path-storage.yaml
+
+    - name: Set local-path as default StorageClass
+      kubernetes.core.k8s:
+        state: patched
+        kind: StorageClass
+        name: local-path
+        definition:
+          metadata:
+            annotations:
+              storageclass.kubernetes.io/is-default-class: "true"

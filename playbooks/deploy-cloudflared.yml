@@ -1,0 +1,118 @@
+---
+# Cloudflared tunnel (connector-token flow) — publishes public hostnames
+# configured in the Cloudflare dashboard to in-cluster Services. This playbook
+# only deploys the connector; the tunnel itself and its public-hostname routes
+# are managed in Cloudflare Zero Trust → Networks → Tunnels.
+#
+# To publish a new service:
+#   1. In the Cloudflare dashboard, open the tunnel → Public Hostname → Add
+#   2. Hostname: e.g. app.example.com (Cloudflare auto-creates the CNAME)
+#   3. Service: http://<svc>.<namespace>.svc.cluster.local:<port>
+- name: Deploy cloudflared tunnel
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Create cloudflared namespace
+      kubernetes.core.k8s:
+        name: "{{ cloudflared_namespace }}"
+        api_version: v1
+        kind: Namespace
+        state: present
+
+    - name: Create cloudflared tunnel token Secret
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: cloudflared-token
+            namespace: "{{ cloudflared_namespace }}"
+          type: Opaque
+          stringData:
+            token: "{{ cloudflared_tunnel_token }}"
+
+    - name: Create cloudflared Deployment
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: cloudflared
+            namespace: "{{ cloudflared_namespace }}"
+          spec:
+            replicas: "{{ cloudflared_replicas }}"
+            selector:
+              matchLabels:
+                app: cloudflared
+            template:
+              metadata:
+                labels:
+                  app: cloudflared
+              spec:
+                containers:
+                  - name: cloudflared
+                    image: "{{ cloudflared_image }}"
+                    # --protocol http2 forces HTTP/2 instead of QUIC (UDP/7844),
+                    # which matters on hosts where outbound UDP is blocked or
+                    # unreliable (common on restrictive NATs).
+                    args:
+                      - tunnel
+                      - --no-autoupdate
+                      - --protocol
+                      - http2
+                      - --metrics
+                      - 0.0.0.0:2000
+                      - run
+                    env:
+                      - name: TUNNEL_TOKEN
+                        valueFrom:
+                          secretKeyRef:
+                            name: cloudflared-token
+                            key: token
+                    # /ready returns non-200 until the tunnel registers with
+                    # Cloudflare, which can take 30–60s on a cold start. Be
+                    # patient before killing the pod.
+                    livenessProbe:
+                      httpGet:
+                        path: /ready
+                        port: 2000
+                      failureThreshold: 3
+                      initialDelaySeconds: 60
+                      periodSeconds: 30
+                    ports:
+                      - name: metrics
+                        containerPort: 2000
+
+    - name: Wait for cloudflared deployment to be available
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: cloudflared
+        namespace: "{{ cloudflared_namespace }}"
+      register: cloudflared_deploy
+      until:
+        - cloudflared_deploy.resources | length > 0
+        - (cloudflared_deploy.resources[0].status.availableReplicas | default(0)) == (cloudflared_replicas | int)
+      retries: 30
+      delay: 10
+
+    - name: Display cloudflared verification
+      ansible.builtin.debug:
+        msg: |
+          ========== CLOUDFLARED VERIFICATION ==========
+          Namespace: {{ cloudflared_namespace }}
+          Replicas:  {{ cloudflared_replicas }}
+
+          Public hostnames (route → Service) are configured in the Cloudflare
+          dashboard, not here. Example mapping:
+            app.example.com → http://<svc>.<namespace>.svc.cluster.local:<port>
+
+          Verify tunnel is connected:
+            kubectl -n {{ cloudflared_namespace }} logs deploy/cloudflared | grep "Registered tunnel connection"
+
+          On the dashboard the tunnel should show {{ cloudflared_replicas }} active connectors.
+          ==============================================

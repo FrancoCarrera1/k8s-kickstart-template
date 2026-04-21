@@ -1,0 +1,30 @@
+---
+# Falco values — runtime security monitoring via syscall inspection.
+# modern_ebpf driver needs kernel >= 5.8 and skips the kernel-headers /
+# driver-compile dance the legacy kmod/ebpf drivers require. Rocky 9 is fine.
+driver:
+  kind: {{ falco_driver }}
+
+# Ship events to falcosidekick (fan-out), and enable the web UI subchart
+# for a browsable event dashboard on the shared Gateway.
+falcosidekick:
+  enabled: true
+  webui:
+    enabled: {{ falco_ui_enabled | lower }}
+    # We expose the UI via HTTPRoute on the shared Gateway, so the chart's
+    # own ingress stays off.
+    ingress:
+      enabled: false
+    # falcosidekick-ui takes a single --user flag in "user:password" form.
+    # Password sourced from vault.yml.
+    user: "{{ falco_ui_user }}:{{ falco_ui_password }}"
+  config:
+    # Emit Falco events as Prometheus metrics so kube-prometheus-stack can
+    # scrape them (ServiceMonitor is created automatically when metrics are on).
+    prometheus:
+      extralabels: ""
+
+# Rule packs are managed by falcoctl using the chart's defaults (falco-rules
+# from ghcr.io/falcosecurity/rules). Don't override refs here — extra artifacts
+# like k8s-audit-rules aren't in the default index and the init container will
+# CrashLoopBackOff looking for them.

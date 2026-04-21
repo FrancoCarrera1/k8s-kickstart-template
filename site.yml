@@ -1,0 +1,30 @@
+---
+# Site playbook for Kubernetes cluster deployment with Cilium CNI
+#
+# Deployment workflow using tags:
+#
+#   Step 1 - Cluster setup + Cilium CLI (skip Cilium post-deploy tasks):
+#     ansible-playbook site.yml -K --tags setup,k8s_install,control_plane,kubectl_config,worker_join,cilium_cli
+#
+#   Step 2 - Deploy Cilium via Helm:
+#     ansible-playbook site.yml --tags helm
+#
+#   Step 3 - Cilium verification, connectivity, Hubble, network policy:
+#     ansible-playbook site.yml --tags node_verify,coredns,cilium_verify,cilium_test,hubble,cilium_policy,cilium_cleanup
+#
+#   Subset examples:
+#     ansible-playbook site.yml --limit control_plane --tags cilium_cli
+#     ansible-playbook site.yml --limit workers --tags setup,k8s_install
+
+- name: Kubernetes cluster setup and Cilium CNI
+  hosts: kubernetes
+  become: true
+  roles:
+    - role: k8s-kickstart
+
+- name: Deploy Helm charts
+  hosts: control_plane
+  become: false
+  roles:
+    - role: k8s-helm-deploy
+      tags: [helm]

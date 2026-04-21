@@ -1,0 +1,122 @@
+---
+# Install the cluster's internal CA on every node so containerd trusts
+# harbor.{{ cluster_domain }}. Without this, any pod that pulls from Harbor fails with:
+#   x509: certificate signed by unknown authority
+#
+# The CA is whatever ca-issuer signs with (see deploy-cert-manager.yml).
+# containerd's config_path flip lives in the k8s-kickstart role (tag: setup).
+
+- name: Fetch internal CA cert from cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Get internal CA Secret
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Secret
+        name: "{{ internal_ca_secret }}"
+        namespace: cert-manager
+      register: internal_ca_secret_info
+
+    - name: Fail if CA Secret is missing
+      ansible.builtin.fail:
+        msg: "Secret cert-manager/{{ internal_ca_secret }} not found — run deploy-cert-manager.yml first"
+      when: internal_ca_secret_info.resources | length == 0
+
+    - name: Set CA cert content fact
+      ansible.builtin.set_fact:
+        internal_ca_cert_pem: "{{ internal_ca_secret_info.resources[0].data['ca.crt'] | b64decode }}"
+
+- name: Distribute internal CA to cluster nodes
+  hosts: kubernetes
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Ensure containerd certs.d directory for Harbor
+      ansible.builtin.file:
+        path: "/etc/containerd/certs.d/{{ harbor_hostname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Write internal CA cert
+      ansible.builtin.copy:
+        content: "{{ hostvars['localhost']['internal_ca_cert_pem'] }}"
+        dest: "/etc/containerd/certs.d/{{ harbor_hostname }}/ca.crt"
+        mode: "0644"
+      notify: Restart containerd
+
+    - name: Write hosts.toml for Harbor registry
+      ansible.builtin.copy:
+        dest: "/etc/containerd/certs.d/{{ harbor_hostname }}/hosts.toml"
+        mode: "0644"
+        content: |
+          server = "https://{{ harbor_hostname }}"
+
+          [host."https://{{ harbor_hostname }}"]
+            capabilities = ["pull", "resolve", "push"]
+            ca = "/etc/containerd/certs.d/{{ harbor_hostname }}/ca.crt"
+      notify: Restart containerd
+
+    # kubelet pulls read certs.d, but ctr/curl/podman use the OS trust store —
+    # install the CA there too so every tool on the node trusts Harbor.
+    - name: Install internal CA in system trust store
+      ansible.builtin.copy:
+        content: "{{ hostvars['localhost']['internal_ca_cert_pem'] }}"
+        dest: /etc/pki/ca-trust/source/anchors/ramsec-internal-ca.crt
+        mode: "0644"
+      notify: Update CA trust
+
+  handlers:
+    - name: Restart containerd
+      ansible.builtin.service:
+        name: containerd
+        state: restarted
+
+    - name: Update CA trust
+      ansible.builtin.command: update-ca-trust extract
+      changed_when: true
+
+  post_tasks:
+    - name: Display Harbor node-trust verification
+      ansible.builtin.debug:
+        msg: |
+          ========== HARBOR NODE TRUST ==========
+          CA installed at: /etc/containerd/certs.d/{{ harbor_hostname }}/ca.crt
+          hosts.toml:      /etc/containerd/certs.d/{{ harbor_hostname }}/hosts.toml
+          =======================================
+
+# node01 is the dev workstation — install podman + skopeo there so the user
+# can push images to Harbor. Both honor the OS trust store populated above.
+- name: Install Podman + skopeo on control plane
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install podman and skopeo
+      ansible.builtin.dnf:
+        name:
+          - podman
+          - skopeo
+        state: present
+
+    - name: Display podman usage
+      ansible.builtin.debug:
+        msg: |
+          ========== PODMAN / SKOPEO READY ==========
+          Log in (one time, creds at ~/.config/containers/auth.json):
+            podman login {{ harbor_hostname }}
+
+          Push an image:
+            podman pull docker.io/library/hello-world:latest
+            podman tag docker.io/library/hello-world:latest {{ harbor_hostname }}/library/hello-world:latest
+            podman push {{ harbor_hostname }}/library/hello-world:latest
+
+          Or copy between registries with no local storage:
+            skopeo copy docker://docker.io/library/hello-world:latest \
+                        docker://{{ harbor_hostname }}/library/hello-world:latest
+
+          Verify the cluster can pull from Harbor:
+            kubectl run test --rm -it --restart=Never \
+              --image={{ harbor_hostname }}/library/hello-world:latest
+          ===========================================

@@ -1,0 +1,85 @@
+---
+- name: Configure dnsmasq on node01 as DNS proxy for {{ cluster_domain }}
+  hosts: "{{ groups['control_plane'][0] }}"
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install dnsmasq
+      ansible.builtin.dnf:
+        name: dnsmasq
+        state: present
+
+    - name: Write dnsmasq config
+      ansible.builtin.copy:
+        dest: "/etc/dnsmasq.d/{{ cluster_domain }}.conf"
+        mode: "0644"
+        content: |
+          port=53
+          no-resolv
+          bind-interfaces
+          interface=eth0
+          interface=tailscale0
+          interface=lo
+          server=/{{ cluster_domain }}/127.0.0.1#30053
+          server=8.8.8.8
+          server=8.8.4.4
+      notify: Restart dnsmasq
+
+    - name: Remove forward-port rules (no longer needed)
+      ansible.builtin.command: >
+        firewall-cmd --zone={{ item.zone }}
+        --remove-forward-port=port=53:proto={{ item.proto }}:toport=30053
+        --permanent
+      loop:
+        - { zone: public,  proto: udp }
+        - { zone: public,  proto: tcp }
+        - { zone: trusted, proto: udp }
+        - { zone: trusted, proto: tcp }
+      failed_when: false
+
+    - name: Open port 53 in public zone
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        zone: public
+        permanent: true
+        state: enabled
+        immediate: true
+      loop:
+        - "53/udp"
+        - "53/tcp"
+
+    - name: Open port 53 in trusted zone
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        zone: trusted
+        permanent: true
+        state: enabled
+        immediate: true
+      loop:
+        - "53/udp"
+        - "53/tcp"
+
+    - name: Add tailscale0 to trusted zone
+      ansible.posix.firewalld:
+        zone: trusted
+        interface: tailscale0
+        permanent: true
+        state: enabled
+        immediate: true
+
+    - name: Reload firewalld
+      ansible.builtin.service:
+        name: firewalld
+        state: reloaded
+
+    - name: Enable and start dnsmasq
+      ansible.builtin.service:
+        name: dnsmasq
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Restart dnsmasq
+      ansible.builtin.service:
+        name: dnsmasq
+        state: restarted

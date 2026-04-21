@@ -1,0 +1,24 @@
+---
+# Helm values for metallb/metallb chart
+# Rendered at deploy time — vault vars are injected here by Ansible
+
+controller:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+
+speaker:
+  # FRR is only needed for BGP mode; we run L2 mode
+  frr:
+    enabled: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi

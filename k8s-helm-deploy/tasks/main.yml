@@ -1,0 +1,131 @@
+#SPDX-License-Identifier: MIT-0
+---
+# tasks file for k8s-helm-deploy
+# Dynamically deploy Helm charts using Ansible variables and Jinja2 templates
+
+# Phase 1: Install Helm binary
+- name: Helm Install - Check if Helm is already installed
+  ansible.builtin.command: helm version --short
+  register: helm_installed
+  changed_when: false
+  failed_when: false
+  when: inventory_hostname in groups['control_plane']
+
+- name: Helm Install - Download Helm install script
+  ansible.builtin.get_url:
+    url: https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3
+    dest: /tmp/get_helm.sh
+    mode: "0755"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - helm_installed.rc != 0
+
+- name: Helm Install - Install Helm {{ helm_version }}
+  ansible.builtin.command: /tmp/get_helm.sh --version v{{ helm_version }}
+  become: true
+  environment:
+    DESIRED_VERSION: "v{{ helm_version }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - helm_installed.rc != 0
+
+- name: Helm Install - Verify Helm version
+  ansible.builtin.command: helm version --short
+  register: helm_version_check
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+
+- name: Helm Install - Display Helm version
+  ansible.builtin.debug:
+    msg: "Helm installed: {{ helm_version_check.stdout }}"
+  when: inventory_hostname in groups['control_plane']
+
+# Phase 2: Create values directory for rendered templates
+- name: Helm Values - Create temporary values directory
+  ansible.builtin.file:
+    path: "{{ helm_values_dir }}"
+    state: directory
+    mode: "0755"
+  when: inventory_hostname in groups['control_plane']
+
+# Phase 3: Add Helm repositories
+- name: Helm Repos - Add chart repositories
+  ansible.builtin.command: >
+    helm repo add {{ item.repo_name }} {{ item.repo_url }}
+  loop: "{{ helm_apps }}"
+  register: repo_add_result
+  changed_when: "'has been added' in repo_add_result.stdout"
+  when: inventory_hostname in groups['control_plane']
+
+- name: Helm Repos - Update repository cache
+  ansible.builtin.command: helm repo update
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+
+# Phase 4: Render values templates and deploy charts
+- name: Helm Deploy - Render values templates
+  ansible.builtin.template:
+    src: "values/{{ item.values_template }}"
+    dest: "{{ helm_values_dir }}/{{ item.name }}-values.yml"
+    mode: "0644"
+  loop: "{{ helm_apps }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - item.values_template is defined
+
+- name: Helm Deploy - Create namespaces
+  ansible.builtin.command: >
+    kubectl create namespace {{ item.namespace }}
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  loop: "{{ helm_apps }}"
+  register: ns_create
+  changed_when: ns_create.rc == 0
+  failed_when: false
+  when:
+    - inventory_hostname in groups['control_plane']
+    - item.create_namespace | default(true)
+
+- name: Helm Deploy - Install or upgrade charts
+  ansible.builtin.command: >-
+    helm upgrade --install {{ item.name }} {{ item.chart }}
+    --namespace {{ item.namespace }}
+    {% if item.version is defined %}--version {{ item.version }}{% endif %}
+    {% if item.values_template is defined %}--values {{ helm_values_dir }}/{{ item.name }}-values.yml{% endif %}
+    {% if item.wait | default(false) %}--wait --timeout {{ item.wait_timeout | default('300s') }}{% endif %}
+    --atomic
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  loop: "{{ helm_apps }}"
+  register: helm_deploy_result
+  when: inventory_hostname in groups['control_plane']
+
+- name: Helm Deploy - Display deployment results
+  ansible.builtin.debug:
+    msg: |
+      Chart: {{ item.item.name }}
+      Status: {{ 'SUCCESS' if item.rc == 0 else 'FAILED' }}
+      Output: {{ item.stdout_lines[-3:] | join('\n') if item.stdout_lines | length > 0 else 'No output' }}
+  loop: "{{ helm_deploy_result.results }}"
+  when:
+    - inventory_hostname in groups['control_plane']
+    - helm_deploy_result.results is defined
+
+# Phase 5: Verify deployments
+- name: Helm Verify - List deployed releases
+  ansible.builtin.shell: |
+    export KUBECONFIG={{ admin_home }}/.kube/config
+    helm list --all-namespaces
+  environment:
+    KUBECONFIG: "{{ admin_home }}/.kube/config"
+  register: helm_releases
+  changed_when: false
+  when: inventory_hostname in groups['control_plane']
+
+- name: Helm Verify - Display deployed releases
+  ansible.builtin.debug:
+    msg: |
+      ========== HELM DEPLOYMENTS ==========
+      {{ helm_releases.stdout }}
+      ========================================
+  when: inventory_hostname in groups['control_plane']

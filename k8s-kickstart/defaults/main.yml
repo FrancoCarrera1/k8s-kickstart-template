@@ -1,0 +1,112 @@
+#SPDX-License-Identifier: MIT-0
+---
+# defaults file for k8s-kickstart
+
+# Kubernetes hosts to add to /etc/hosts for cluster DNS resolution
+k8s_hosts:
+  - name: k8s-master
+    ip: 192.168.1.8
+  - name: k8s-worker1
+    ip: 192.168.1.9
+  - name: k8s-worker2
+    ip: 192.168.1.10
+
+# Kubernetes control plane firewall ports (6443 = API, 2379-2380 = etcd, 10250/10259/10257 = kubelet/scheduler/controller)
+control_node_ports:
+  - port: 6443
+    protocol: tcp
+    comment: Kubernetes API server
+  - port: 2379-2380
+    protocol: tcp
+    comment: etcd server client API
+  - port: 10250
+    protocol: tcp
+    comment: Kubelet API
+  - port: 10259
+    protocol: tcp
+    comment: kube-scheduler
+  - port: 10257
+    protocol: tcp
+    comment: kube-controller-manager
+
+# Kubernetes worker node firewall ports (10250 = kubelet, 10256 = kube-proxy, 4194 = kubelet cAdvisor)
+worker_node_ports:
+  - port: 10250
+    protocol: tcp
+    comment: Kubelet API
+  - port: 10256
+    protocol: tcp
+    comment: kube-proxy
+  - port: 4194
+    protocol: tcp
+    comment: kubelet cAdvisor
+
+# Cilium CNI firewall ports (applied to all nodes)
+cilium_ports:
+  - port: 8472
+    protocol: udp
+    comment: Cilium VXLAN overlay
+  - port: 4240
+    protocol: tcp
+    comment: Cilium health checks
+  - port: 4244
+    protocol: tcp
+    comment: Hubble server
+  - port: 4245
+    protocol: tcp
+    comment: Hubble relay
+
+# Kernel modules required for Kubernetes networking
+k8s_kernel_modules:
+  - br_netfilter # Bridge netfilter module for iptables to work on bridge interfaces
+  - overlay # OverlayFS module for container image storage
+
+# Sysctl parameters required for Kubernetes networking and security
+k8s_sysctl_params:
+  net.bridge.bridge-nf-call-iptables: 1 # Allow iptables rules on bridge interfaces
+  net.bridge.bridge-nf-call-ip6tables: 1 # Allow IPv6 iptables rules on bridge interfaces
+  net.ipv4.ip_forward: 1 # Enable IP forwarding for pod-to-pod communication
+  net.ipv4.conf.all.forwarding: 1 # Enable global IP forwarding
+  net.ipv4.conf.default.forwarding: 1 # Enable IP forwarding on new interfaces
+
+# Containerd configuration options
+containerd_config_version: 3
+containerd_cgroup_driver: systemd # Must match kubelet cgroup driver (systemd or cgroupfs)
+containerd_storage_type: overlay2 # OverlayFS for image storage
+
+# Kubernetes version pinning (do not use latest - pin explicitly)
+kubernetes_version: "1.35" # Major.minor version (e.g., 1.31, 1.32)
+kubernetes_apt_release: "1.35.3" # Full debian version (kubeadm, kubelet, kubectl)
+
+# Kubernetes cluster configuration
+pod_network_cidr: "10.244.0.0/16" # Pod network CIDR (Cilium and other CNI compatible)
+service_cidr: "10.96.0.0/12" # Service network CIDR
+control_plane_endpoint: "{{ groups['control_plane'][0] }}:6443" # Control plane endpoint
+
+# Node configuration
+node_hostname: "{{ inventory_hostname_short }}" # Will be set by each node
+kubectl_user: "{{ ansible_user_id | default('root') }}" # Admin user for kubectl config
+kubectl_config_dir: "/home/{{ kubectl_user }}/.kube" # kubectl config directory
+
+# Admin user for kubeconfig (the SSH/login user, not root)
+admin_user: "{{ ansible_user }}"
+admin_home: "/home/{{ ansible_user }}"
+
+# Base packages installed on all nodes during setup
+base_packages:
+  - git
+  - tar
+  - curl
+  - wget
+  - vim
+  - tmux
+
+# Cilium CLI version
+cilium_cli_version: "0.18.3"
+
+# Hubble CLI version
+hubble_cli_version: "1.17.3"
+
+# Cilium network policy test namespace
+cilium_test_namespace: "cilium-test"
+cilium_test_allowed_label: "access: allowed"

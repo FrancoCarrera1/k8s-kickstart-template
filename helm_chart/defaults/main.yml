@@ -1,0 +1,37 @@
+#SPDX-License-Identifier: MIT-0
+---
+# defaults file for helm_chart
+# Required vars
+# helm_chart_name, helm_chart_ref, helm_repo_name, helm_repo_url
+
+helm_release_name: "{{ helm_chart_name }}"
+helm_namespace: "{{ helm_chart_name }}"
+helm_create_namespace: true
+helm_chart_version: ""
+helm_release_state: present
+helm_wait: true
+helm_wait_timeout: "10m"
+
+# Inline values dict
+helm_values: {}
+
+# Plain values files (passed through as-is)
+helm_values_files: []
+
+# Jinja-templated values files - rendered before being passed to helm
+# Each item can be a string (path) or dict: { src: path, dest: optional }
+helm_values_templates: []
+
+# Where rendered templates land (on the Ansible controller)
+helm_render_dir: "{{ playbook_dir }}/.rendered/{{ helm_release_name }}"
+
+helm_kubeconfig: "{{ lookup('env', 'KUBECONFIG') | default(omit, true) }}"
+helm_kube_context: "{{ omit }}"
+
+# Workloads to rollout-restart after the helm release is applied (only when
+# helm reports changed=true). Kubernetes does not re-read Secrets/ConfigMaps
+# in running pods, so a values change that only touches a Secret (e.g.
+# falcosidekick-ui credentials) is invisible until the pod restarts. Each
+# item: {kind, name, namespace?}. kind ∈ Deployment / DaemonSet / StatefulSet.
+# Leave empty to skip.
+helm_rollout_restart: []

@@ -1,0 +1,12 @@
+[defaults]
+roles_path         = ./roles:./
+collections_path   = ~/.ansible/collections
+inventory          = ./inventory
+host_key_checking  = False
+# Optional: point at a file containing your vault password so you don't have
+# to pass --ask-vault-pass every run. The file should be chmod 600.
+# vault_password_file = ./vault-pass.txt
+
+[privilege_escalation]
+become        = False
+become_method = sudo

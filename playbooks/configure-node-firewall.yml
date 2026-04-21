@@ -1,0 +1,35 @@
+---
+- name: Open Kubernetes NodePort range in firewalld on all nodes
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Open NodePort range in public zone
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        zone: public
+        permanent: true
+        state: enabled
+        immediate: true
+      loop:
+        - "30000-32767/tcp"
+        - "30000-32767/udp"
+
+    - name: Open NodePort range in trusted zone
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        zone: trusted
+        permanent: true
+        state: enabled
+        immediate: true
+      loop:
+        - "30000-32767/tcp"
+        - "30000-32767/udp"
+
+    - name: Add tailscale0 to trusted zone
+      ansible.posix.firewalld:
+        zone: trusted
+        interface: tailscale0
+        permanent: true
+        state: enabled
+        immediate: true

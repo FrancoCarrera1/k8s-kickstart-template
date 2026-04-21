@@ -1,0 +1,59 @@
+---
+- name: Deploy Vaultwarden
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  pre_tasks:
+    - name: Create Vaultwarden namespace
+      kubernetes.core.k8s:
+        name: "{{ vaultwarden_namespace }}"
+        api_version: v1
+        kind: Namespace
+        state: present
+
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: vaultwarden
+        helm_repo_url: https://guerzon.github.io/vaultwarden
+        helm_chart_name: vaultwarden
+        helm_chart_ref: vaultwarden/vaultwarden
+        helm_chart_version: "{{ vaultwarden_chart_version }}"
+        helm_namespace: "{{ vaultwarden_namespace }}"
+        helm_create_namespace: false
+        helm_values_templates:
+          - templates/vaultwarden.yml.j2
+
+  post_tasks:
+    - name: Wait for Vaultwarden deployment to be available
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: vaultwarden
+        namespace: "{{ vaultwarden_namespace }}"
+      register: vw_deploy
+      until:
+        - vw_deploy.resources | length > 0
+        - (vw_deploy.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 30
+      delay: 10
+
+    - name: Display Vaultwarden verification
+      ansible.builtin.debug:
+        msg: |
+          ========== VAULTWARDEN VERIFICATION ==========
+          Public URL: https://{{ vaultwarden_hostname }} (via cloudflared tunnel)
+          Admin UI:   https://{{ vaultwarden_hostname }}/admin (token in vault)
+          Backend:    {{ vaultwarden_namespace }}/vaultwarden:80
+
+          Vaultwarden is public-only: the Cloudflare tunnel reaches this
+          Service directly, no in-cluster HTTPRoute/Gateway path.
+
+          Importing data from existing instance:
+            1. Stop the old Vaultwarden to quiesce the DB
+            2. Copy db.sqlite3 + attachments/ to the PVC:
+                 kubectl cp db.sqlite3 {{ vaultwarden_namespace }}/<pod>:/data/
+                 kubectl cp attachments/ {{ vaultwarden_namespace }}/<pod>:/data/
+            3. Restart the pod: kubectl -n {{ vaultwarden_namespace }} rollout restart statefulset/vaultwarden
+          ==============================================

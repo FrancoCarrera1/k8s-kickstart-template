@@ -1,0 +1,132 @@
+---
+- name: Deploy Kyverno policy engine
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  roles:
+    - role: helm_chart
+      vars:
+        helm_repo_name: kyverno
+        helm_repo_url: https://kyverno.github.io/kyverno/
+        helm_chart_name: kyverno
+        helm_chart_ref: kyverno/kyverno
+        helm_chart_version: "{{ kyverno_chart_version }}"
+        helm_namespace: "{{ kyverno_namespace }}"
+        helm_create_namespace: true
+        helm_values_templates:
+          - templates/kyverno.yml.j2
+
+  post_tasks:
+    - name: Wait for Kyverno admission controller to be available
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: kyverno-admission-controller
+        namespace: "{{ kyverno_namespace }}"
+      register: kyverno_admission
+      until:
+        - kyverno_admission.resources | length > 0
+        - (kyverno_admission.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 30
+      delay: 10
+
+    - name: Get Kyverno pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ kyverno_namespace }}"
+      register: kyverno_pods
+
+    - name: Display Kyverno verification
+      ansible.builtin.debug:
+        msg: |
+          ========== KYVERNO VERIFICATION ==========
+          Namespace: {{ kyverno_namespace }}
+          Pods:
+          {% for p in kyverno_pods.resources %}
+            - {{ p.metadata.name }}: {{ p.status.phase }}
+          {% endfor %}
+
+          No policies installed yet. To add the community policy set:
+            helm install kyverno-policies kyverno/kyverno-policies \
+              -n {{ kyverno_namespace }}
+          ==========================================
+
+# Policy Reporter + UI — deployed to the same namespace so the UI can discover
+# the PolicyReport/ClusterPolicyReport CRs Kyverno creates. Exposed via
+# HTTPRoute on the shared Gateway like AWX/Harbor.
+- name: Deploy Policy Reporter UI for Kyverno
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    policy_reporter_release: policy-reporter
+  roles:
+    - role: helm_chart
+      when: kyverno_ui_enabled | default(true)
+      vars:
+        helm_repo_name: policy-reporter
+        helm_repo_url: https://kyverno.github.io/policy-reporter
+        helm_chart_name: policy-reporter
+        helm_chart_ref: policy-reporter/policy-reporter
+        helm_chart_version: "{{ policy_reporter_chart_version }}"
+        helm_namespace: "{{ kyverno_namespace }}"
+        helm_create_namespace: false
+        helm_values_templates:
+          - templates/policy-reporter.yml.j2
+
+  post_tasks:
+    - name: Wait for Policy Reporter UI deployment
+      kubernetes.core.k8s_info:
+        api_version: apps/v1
+        kind: Deployment
+        name: policy-reporter-ui
+        namespace: "{{ kyverno_namespace }}"
+      register: pr_ui
+      until:
+        - pr_ui.resources | length > 0
+        - (pr_ui.resources[0].status.availableReplicas | default(0)) > 0
+      retries: 30
+      delay: 10
+      when: kyverno_ui_enabled | default(true)
+
+    - name: Create HTTPRoute for Policy Reporter UI on the shared Gateway
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: HTTPRoute
+          metadata:
+            name: policy-reporter-ui
+            namespace: "{{ kyverno_namespace }}"
+          spec:
+            parentRefs:
+              - name: "{{ gateway_name }}"
+                namespace: "{{ gateway_namespace }}"
+                sectionName: https
+            hostnames:
+              - "{{ policy_reporter_hostname }}"
+            rules:
+              - matches:
+                  - path:
+                      type: PathPrefix
+                      value: /
+                backendRefs:
+                  - name: policy-reporter-ui
+                    port: 8080
+      when: kyverno_ui_enabled | default(true)
+
+    - name: Display Policy Reporter UI verification
+      ansible.builtin.debug:
+        msg: |
+          ========== POLICY REPORTER UI ==========
+          URL: https://{{ policy_reporter_hostname }}
+          Gateway: {{ gateway_namespace }}/{{ gateway_name }} (listener: https)
+          Backend: {{ kyverno_namespace }}/policy-reporter-ui:8080
+
+          Ensure {{ policy_reporter_hostname }} is in internal_dns_records
+          (pointing at gateway_loadbalancer_ip), then re-run configure-coredns.yml
+          if you added it after the last DNS deploy.
+          ========================================
+      when: kyverno_ui_enabled | default(true)

@@ -1,0 +1,75 @@
+---
+- name: Configure CoreDNS for internal {{ cluster_domain }} DNS
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Render CoreDNS Corefile
+      ansible.builtin.template:
+        src: ../helm_chart/templates/coredns-corefile.j2
+        dest: /tmp/coredns-corefile
+        mode: "0600"
+
+    - name: Patch CoreDNS ConfigMap
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: coredns
+            namespace: kube-system
+          data:
+            Corefile: "{{ lookup('file', '/tmp/coredns-corefile') }}"
+
+    - name: Create CoreDNS external NodePort service
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: coredns-external
+            namespace: kube-system
+          spec:
+            selector:
+              k8s-app: kube-dns
+            type: NodePort
+            ports:
+              - name: dns-udp
+                port: 53
+                protocol: UDP
+                targetPort: 53
+                nodePort: 30053
+              - name: dns-tcp
+                port: 53
+                protocol: TCP
+                targetPort: 53
+                nodePort: 30053
+
+    - name: Restart CoreDNS to pick up ConfigMap changes
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: coredns
+            namespace: kube-system
+          spec:
+            template:
+              metadata:
+                annotations:
+                  kubectl.kubernetes.io/restartedAt: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+
+# dnsmasq fronts CoreDNS on port 53 and caches answers up to TTL — restart it
+# so updated internal_dns_records take effect immediately instead of on expiry.
+- name: Flush dnsmasq cache on node01
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Restart dnsmasq
+      ansible.builtin.service:
+        name: dnsmasq
+        state: restarted

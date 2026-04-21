@@ -1,0 +1,13 @@
+# Rendered Helm values (produced by helm_chart role at deploy time)
+.rendered/
+**/.rendered/
+
+# Ansible cruft
+*.retry
+.vault_pass
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

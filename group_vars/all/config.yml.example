@@ -1,0 +1,135 @@
+---
+# Copy this file to config.yml and adjust for your environment.
+# Secrets go in secrets.yml (ansible-vault) — see secrets.yml.example.
+
+# ---- Cluster-wide basics ---------------------------------------------------
+
+# Your internal domain. Every *_hostname below is derived from this, so you
+# can rebrand the whole stack by changing just this value. Make sure your
+# CoreDNS config (playbooks/configure-coredns.yml) resolves this domain to
+# gateway_loadbalancer_ip.
+cluster_domain: example.com
+
+# cert-manager issuer name. Every app requests TLS via this issuer. ca-issuer
+# signs with an internal CA bootstrapped by selfsigned-issuer (see
+# deploy-cert-manager.yml). Trust the CA cert once on clients and every cert
+# under cluster_domain is trusted.
+cluster_cert_issuer: ca-issuer
+cluster_ingress_class: nginx
+
+# Internal CA bootstrap
+internal_ca_cert_name: internal-ca
+internal_ca_secret: internal-ca-tls
+internal_ca_common_name: "{{ cluster_domain }} internal CA"
+
+# ---- MetalLB (LoadBalancer for bare metal) ---------------------------------
+# L2 mode. The pool range must be a set of unused IPs on your node LAN.
+metallb_namespace: metallb-system
+metallb_chart_version: "0.14.9"
+metallb_ip_pool_name: primary-pool
+metallb_ip_pool_range: "192.168.1.240-192.168.1.250"
+
+# Legacy ingress-nginx VIP (kept only if you still run ingress-nginx alongside
+# the Gateway). Must be inside metallb_ip_pool_range.
+ingress_loadbalancer_ip: "192.168.1.240"
+
+# ---- Gateway API (Cilium-backed) -------------------------------------------
+gateway_api_crd_version: "v1.2.0"
+gateway_namespace: gateway-system
+gateway_name: cluster-gateway
+# Shared Gateway VIP. Must be inside metallb_ip_pool_range.
+gateway_loadbalancer_ip: "192.168.1.241"
+wildcard_cert_name: wildcard-cluster
+wildcard_cert_secret: wildcard-cluster-tls
+
+# ---- Internal DNS records --------------------------------------------------
+# Anything behind the shared Gateway resolves to gateway_loadbalancer_ip. Add
+# new services here, then re-run playbooks/configure-coredns.yml to apply.
+internal_dns_records:
+  - hostname: "awx.{{ cluster_domain }}"
+    ip: "{{ gateway_loadbalancer_ip }}"
+  - hostname: "harbor.{{ cluster_domain }}"
+    ip: "{{ gateway_loadbalancer_ip }}"
+  - hostname: "kyverno.{{ cluster_domain }}"
+    ip: "{{ gateway_loadbalancer_ip }}"
+  - hostname: "grafana.{{ cluster_domain }}"
+    ip: "{{ gateway_loadbalancer_ip }}"
+  - hostname: "falco.{{ cluster_domain }}"
+    ip: "{{ gateway_loadbalancer_ip }}"
+
+# ---- AWX (Ansible controller) ----------------------------------------------
+awx_instance_name: awx
+awx_namespace: awx
+awx_hostname: "awx.{{ cluster_domain }}"
+awx_admin_user: admin
+awx_replicas: 1
+awx_resource_requests_cpu: "500m"
+awx_resource_requests_memory: "1Gi"
+awx_resource_limits_cpu: "2"
+awx_resource_limits_memory: "4Gi"
+
+# ---- Kyverno (policy engine) -----------------------------------------------
+kyverno_namespace: kyverno
+kyverno_chart_version: "3.3.4"
+kyverno_admission_replicas: 1
+kyverno_background_replicas: 1
+kyverno_cleanup_replicas: 1
+kyverno_reports_replicas: 1
+
+# Policy Reporter UI
+kyverno_ui_enabled: true
+policy_reporter_chart_version: "2.24.2"
+policy_reporter_hostname: "kyverno.{{ cluster_domain }}"
+
+# ---- Vaultwarden (self-hosted Bitwarden) -----------------------------------
+vaultwarden_namespace: vaultwarden
+vaultwarden_chart_version: "0.31.6"
+# If Vaultwarden is ONLY reachable internally, use a subdomain under
+# cluster_domain. If you publish it via Cloudflare Tunnel, use your public
+# domain here — Bitwarden clients refuse to log in unless this matches the
+# URL they typed in the browser.
+vaultwarden_hostname: "vault.{{ cluster_domain }}"
+vaultwarden_storage_class: local-path
+vaultwarden_data_size: "5Gi"
+vaultwarden_domain: "https://{{ vaultwarden_hostname }}"
+
+# ---- Cloudflared tunnel (optional, for public exposure) --------------------
+# The tunnel itself (and any public hostname → Service routes) is configured
+# in the Cloudflare dashboard under Zero Trust → Networks → Tunnels. This
+# deployment only runs the connector. The connector token lives in
+# secrets.yml as cloudflared_tunnel_token.
+cloudflared_namespace: cloudflared
+cloudflared_replicas: 1
+cloudflared_image: "cloudflare/cloudflared:2025.1.1"
+
+# ---- kube-prometheus-stack (Prometheus + Grafana + AlertManager) -----------
+prometheus_stack_namespace: monitoring
+prometheus_stack_chart_version: "67.4.0"
+prometheus_storage_class: local-path
+prometheus_retention: "15d"
+prometheus_storage_size: "50Gi"
+alertmanager_storage_size: "5Gi"
+grafana_storage_size: "5Gi"
+grafana_hostname: "grafana.{{ cluster_domain }}"
+grafana_admin_user: admin
+
+# ---- Falco (runtime security) ----------------------------------------------
+falco_namespace: falco
+falco_chart_version: "8.0.2"
+# modern_ebpf requires kernel >= 5.8. Use 'ebpf' or 'kmod' on older kernels.
+falco_driver: modern_ebpf
+falco_ui_enabled: true
+falco_hostname: "falco.{{ cluster_domain }}"
+falco_ui_user: admin
+
+# ---- Harbor (container registry) -------------------------------------------
+harbor_namespace: harbor
+harbor_chart_version: "1.14.0"
+harbor_hostname: "harbor.{{ cluster_domain }}"
+harbor_tls_secret: harbor-tls
+harbor_storage_class: local-path
+harbor_registry_size: "20Gi"
+harbor_jobservice_size: "5Gi"
+harbor_database_size: "5Gi"
+harbor_redis_size: "2Gi"
+harbor_trivy_size: "5Gi"
